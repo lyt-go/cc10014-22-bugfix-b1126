@@ -621,3 +621,237 @@ def test_completion_summary_requires_all_work_complete():
     # 如果还有未完成工序，提交应该失败
     # 注意：初始seed数据有部分工序未完成
     assert update is None or "未完成" in msg or len(update) > 0
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 测试16：环境报警的排期联动（按区域和在执行工序登记暂停范围）
+# ═══════════════════════════════════════════════════════════════════
+
+def _setup_executing_schedule(process, region, start="2026-11-01", end="2026-11-15"):
+    """准备一条在执行排期：安全交底签认 → 工序发布并开工 → 排期发布并启动。"""
+    safety = ensure_entry(safety_service, {
+        "交底工序": process, "危险源": "高空作业", "防护措施": "安全网",
+    })
+    apply_action(safety_service, safety["id"], "执行交底")
+    apply_action(safety_service, safety["id"], "签认确认")
+    ws = ensure_entry(work_service, {
+        "工序名称": process, "前置工序": "无", "所需工匠": "泥瓦工",
+        "施工区域": region, "预计工时": "40小时",
+    })
+    sched = ensure_entry(schedule_service, {
+        "计划工序": process, "开始日期": start, "结束日期": end,
+    })
+    ws_pub, msg = work_service.run_action(ws["id"], "发布工序")
+    assert ws_pub is not None, f"发布工序失败: {msg}"
+    sched_pub, msg = schedule_service.run_action(sched["id"], "发布排期")
+    assert sched_pub is not None, f"发布排期失败: {msg}"
+    ws_run, msg = work_service.run_action(ws["id"], "开始施工")
+    assert ws_run is not None, f"开始施工失败: {msg}"
+    sched_run, msg = schedule_service.run_action(sched["id"], "启动执行")
+    assert sched_run is not None, f"启动执行失败: {msg}"
+    return ws, sched, safety
+
+
+def _raise_env_alarm(location, temp="39.5", humidity="92"):
+    """登记监测数据并标记异常，返回报警记录。"""
+    env = ensure_entry(env_service, {
+        "监测位置": location, "温度读数": temp, "湿度读数": humidity,
+    })
+    update, msg = env_service.run_action(env["id"], "标记异常")
+    assert update is not None, f"标记异常失败: {msg}"
+    assert update["status"] == "异常报警"
+    return update
+
+
+def test_env_alarm_pauses_only_matching_region_schedule():
+    """东廊标记异常只暂停东廊在执行排期并回写待处理清单，西廊窗口不受影响"""
+    east_ws, east_sched, east_safety = _setup_executing_schedule("东廊彩绘修复", "东廊")
+    west_ws, west_sched, west_safety = _setup_executing_schedule("西廊木构检修", "西廊")
+    # 模拟东廊排期已被移出待处理清单，报警应重新回写
+    store.find("construction_schedule", east_sched["id"])["pending"] = False
+
+    env = _raise_env_alarm("东廊")
+
+    east_row = store.find("construction_schedule", east_sched["id"])
+    west_row = store.find("construction_schedule", west_sched["id"])
+    # 东廊排期：登记暂停范围并回写待处理清单
+    assert east_row["abnormal"] is True
+    assert east_row["pending"] is True
+    assert east_row["报警来源"] == env["id"]
+    assert len(east_row["暂停台账"]) == 1
+    record = east_row["暂停台账"][0]
+    assert record["报警ID"] == env["id"]
+    assert record["监测位置"] == "东廊"
+    assert record["工序"] == "东廊彩绘修复"
+    assert record["窗口"] == "2026-11-01~2026-11-15"
+    # 东廊工序与安全交底同步联动
+    assert store.find("work_sequence", east_ws["id"])["环境报警"] is True
+    assert store.find("safety_briefing", east_safety["id"])["abnormal"] is True
+    # 西廊窗口：保持执行中，无暂停登记，原有状态不变
+    assert west_row["status"] == "执行中"
+    assert west_row["abnormal"] is False
+    assert west_row.get("暂停台账", []) == []
+    assert store.find("work_sequence", west_ws["id"])["abnormal"] is False
+    assert store.find("safety_briefing", west_safety["id"])["abnormal"] is False
+
+
+def test_env_alarm_keeps_unstarted_and_unrelated_abnormal():
+    """未开工排期保留待执行状态，无关排期原有异常不被清掉"""
+    _setup_executing_schedule("东廊斗拱加固", "东廊")
+    # 同区域同工序但未开工的排期：已发布待执行 + 编制中
+    released = ensure_entry(schedule_service, {
+        "计划工序": "东廊斗拱加固", "开始日期": "2027-01-01", "结束日期": "2027-01-31",
+    })
+    apply_action(schedule_service, released["id"], "发布排期")
+    drafting = ensure_entry(schedule_service, {
+        "计划工序": "东廊斗拱加固", "开始日期": "2027-02-01", "结束日期": "2027-02-28",
+    })
+    # 无关排期原有异常（seed id=2：已发布且异常）
+    assert store.find("construction_schedule", 2)["abnormal"] is True
+
+    _raise_env_alarm("东廊")
+
+    released_row = store.find("construction_schedule", released["id"])
+    drafting_row = store.find("construction_schedule", drafting["id"])
+    assert released_row["status"] == "已发布"
+    assert released_row["abnormal"] is False
+    assert released_row.get("暂停台账", []) == []
+    assert drafting_row["status"] == "编制中"
+    assert drafting_row["abnormal"] is False
+    assert drafting_row.get("暂停台账", []) == []
+    # 无关排期：原有异常保留，且不被登记暂停
+    unrelated = store.find("construction_schedule", 2)
+    assert unrelated["abnormal"] is True
+    assert unrelated.get("暂停台账", []) == []
+
+
+def test_env_alarm_duplicate_submission_registers_single_pause():
+    """同一监测事件重复提交只登记一次暂停"""
+    _setup_executing_schedule("东廊墙体除尘", "东廊")
+    env = ensure_entry(env_service, {"监测位置": "东廊", "温度读数": "39", "湿度读数": "90"})
+    first, msg1 = env_service.run_action(env["id"], "标记异常")
+    assert first is not None, msg1
+    # 幂等窗口内重复提交
+    second, msg2 = env_service.run_action(env["id"], "标记异常")
+    assert second is not None
+    assert "已执行过" in msg2
+    # 幂等窗口外重放同一事件的副作用，也不重复登记
+    env_service.cross_module_effect(env["id"], "标记异常", store.find("env_monitor", env["id"]))
+    sched = next(s for s in store.rows("construction_schedule") if s.get("计划工序") == "东廊墙体除尘")
+    assert len(sched["暂停台账"]) == 1
+
+
+def test_env_alarm_list_matches_schedule_ledger():
+    """报警清单与排期处置台账对同一条报警保持一致"""
+    _setup_executing_schedule("东廊地砖重铺", "东廊")
+    env = _raise_env_alarm("东廊")
+
+    alerts = [a for a in env_service.domain_snapshot()["alerts"] if a["报警ID"] == env["id"]]
+    assert len(alerts) == 1
+    ledger = [r for r in schedule_service.domain_snapshot()["处置台账"] if r["报警ID"] == env["id"]]
+    assert len(ledger) == 1
+    assert ledger[0]["计划工序"] == "东廊地砖重铺"
+    assert ledger[0]["监测位置"] == "东廊"
+    assert {p["排期ID"] for p in alerts[0]["暂停排期"]} == {ledger[0]["排期ID"]}
+    assert {p["窗口"] for p in alerts[0]["暂停排期"]} == {ledger[0]["窗口"]}
+
+
+def test_env_alarm_requires_active_work_in_region():
+    """监测点覆盖需核对施工区域和工序：无施工中工序时标记异常被拒绝"""
+    env = ensure_entry(env_service, {"监测位置": "南廊", "温度读数": "38", "湿度读数": "89"})
+    update, msg = env_service.run_action(env["id"], "标记异常")
+    assert update is None
+    assert "无施工中工序" in msg
+
+
+def test_legacy_monitor_records_stay_compatible():
+    """已有的监测记录没有暂停台账字段，快照与处置台账兼容不报错"""
+    # 模拟修复前就已报警的旧监测记录：没有关联的暂停登记
+    legacy = ensure_entry(env_service, {"监测位置": "旧东廊", "温度读数": "37", "湿度读数": "85"})
+    store.find("env_monitor", legacy["id"])["status"] = "异常报警"
+    snapshot = env_service.domain_snapshot()
+    alert = next(a for a in snapshot["alerts"] if a["报警ID"] == legacy["id"])
+    assert alert["暂停排期"] == []
+    # seed 排期没有暂停台账，处置台账为空且不报错
+    assert schedule_service.domain_snapshot()["处置台账"] == []
+
+
+def test_shift_change_after_alarm_keeps_west_schedules_executable():
+    """两条排期均执行中，西廊改到下一班次：东廊暂停有据、西廊旧班次未暂停、新班次可继续"""
+    _setup_executing_schedule("东廊梁架校正", "东廊", start="2026-11-01", end="2026-11-15")
+    _ws, west_sched, _s = _setup_executing_schedule("西廊屋面检修", "西廊", start="2026-11-01", end="2026-11-15")
+
+    env = _raise_env_alarm("东廊")
+
+    # 西廊排期更正到下一班次
+    west_row = store.find("construction_schedule", west_sched["id"])
+    west_row["开始日期"] = "2026-11-16"
+    west_row["结束日期"] = "2026-11-30"
+
+    # 东廊暂停的依据：台账记录报警ID与受暂停窗口
+    east_row = next(s for s in store.rows("construction_schedule") if s.get("计划工序") == "东廊梁架校正")
+    assert east_row["暂停台账"] == [{
+        "报警ID": env["id"], "监测位置": "东廊", "工序": "东廊梁架校正",
+        "窗口": "2026-11-01~2026-11-15", "处置": "暂停",
+    }]
+    # 西廊旧班次（2026-11-01~2026-11-15）不在暂停范围
+    assert west_row.get("暂停台账", []) == []
+    # 新班次可继续执行
+    assert west_row["status"] == "执行中"
+    assert west_row["abnormal"] is False
+
+
+def test_schedule_moved_into_alarm_region_keeps_old_alarm_scoped():
+    """西廊排期移到东廊后旧告警不追溯新窗口，从排期发起后续安排只暂停告警负责窗口"""
+    _ws, east_sched, _s = _setup_executing_schedule("东廊彩绘修复", "东廊")
+    _ws2, west_sched, _s2 = _setup_executing_schedule("西廊木构检修", "西廊")
+
+    env = _raise_env_alarm("东廊")
+
+    # 为东廊工序签认变更签证，作为后续延期的依据
+    change = ensure_entry(change_service, {
+        "变更事项": "东廊环境恢复待工", "变更原因": "环境报警", "影响工序": "东廊彩绘修复",
+    })
+    apply_action(change_service, change["id"], "提出变更")
+    signed, msg = change_service.run_action(change["id"], "签认变更")
+    assert signed is not None, msg
+
+    # 西廊排期更正：移到东廊、改到下一班次
+    west_row = store.find("construction_schedule", west_sched["id"])
+    west_row["计划工序"] = "东廊彩绘修复"
+    west_row["开始日期"] = "2026-11-16"
+    west_row["结束日期"] = "2026-11-30"
+
+    # 旧告警不追溯换班后的新窗口
+    assert west_row.get("暂停台账", []) == []
+    assert west_row["abnormal"] is False
+    # 施工主管可查：告警只覆盖东廊原窗口
+    alert = next(a for a in env_service.domain_snapshot()["alerts"] if a["报警ID"] == env["id"])
+    assert {p["排期ID"] for p in alert["暂停排期"]} == {east_sched["id"]}
+
+    # 从排期发起后续安排：只暂停对该告警负责的窗口，移入的排期不被波及
+    delayed, msg = schedule_service.run_action(east_sched["id"], "申请延期")
+    assert delayed is not None, msg
+    assert delayed["status"] == "已延期"
+    assert west_row["status"] == "执行中"
+    assert west_row["abnormal"] is False
+    assert west_row.get("暂停台账", []) == []
+
+
+def test_dependent_status_links_alarm_and_schedule():
+    """跨模块依赖查询：排期可查覆盖它的告警，告警可查被暂停的排期"""
+    from app.routers.resource import get_dependent_status
+    _setup_executing_schedule("东廊瓦面查补", "东廊")
+    env = _raise_env_alarm("东廊")
+
+    sched = next(s for s in store.rows("construction_schedule") if s.get("计划工序") == "东廊瓦面查补")
+    sched_view = get_dependent_status("construction_schedule", sched["id"])
+    assert any(
+        item["module"] == "env_monitor" and item["id"] == env["id"]
+        for item in sched_view["upstream"]
+    )
+    env_view = get_dependent_status("env_monitor", env["id"])
+    assert any(
+        item["module"] == "construction_schedule" and item["id"] == sched["id"]
+        for item in env_view["downstream"]
+    )

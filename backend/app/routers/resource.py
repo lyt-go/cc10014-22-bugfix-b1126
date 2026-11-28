@@ -174,6 +174,30 @@ def get_dependent_status(module: str, entry_id: int) -> dict[str, Any]:
             if co.get("影响工序", "") == process:
                 result["upstream"].append({"module": "change_order", "id": co.get("id"),
                     "name": co.get("变更事项"), "status": co.get("status")})
+        # 上游补充：覆盖本排期工序施工区域的环境报警，便于查清告警覆盖的施工窗口
+        regions = {
+            ws.get("施工区域", "")
+            for ws in store.rows("work_sequence")
+            if ws.get("工序名称", "") == process
+        }
+        regions.discard("")
+        for env in store.rows("env_monitor"):
+            if env.get("监测位置", "") in regions and env.get("status") == "异常报警":
+                result["upstream"].append({"module": "env_monitor", "id": env.get("id"),
+                    "name": env.get("监测位置"), "status": env.get("status")})
+    elif module == "env_monitor":
+        # 下游：监测点覆盖区域内工序对应的施工排期
+        location = entry.get("监测位置", "")
+        processes = {
+            ws.get("工序名称", "")
+            for ws in store.rows("work_sequence")
+            if ws.get("施工区域", "") == location
+        }
+        processes.discard("")
+        for sched in store.rows("construction_schedule"):
+            if sched.get("计划工序", "") in processes:
+                result["downstream"].append({"module": "construction_schedule", "id": sched.get("id"),
+                    "name": sched.get("计划工序"), "status": sched.get("status")})
 
     return result
 

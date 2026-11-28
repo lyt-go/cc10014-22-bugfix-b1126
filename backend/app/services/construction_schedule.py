@@ -56,7 +56,8 @@ class ConstructionScheduleService(BaseModuleService):
                 if ws_row.get("工序名称", "") == process and ws_row.get("status") == "已发布":
                     ws_row["排期已就绪"] = True
                     effects.append(dict(ws_row))
-        elif action == "已延期":
+        elif action == "申请延期":
+            # 从排期发起的后续安排只影响本排期负责的工序窗口
             process = entry.get("计划工序", "")
             for ws_row in store.rows("work_sequence"):
                 if ws_row.get("工序名称", "") == process:
@@ -72,5 +73,18 @@ class ConstructionScheduleService(BaseModuleService):
             {"工序": r.get("计划工序"), "开始": r.get("开始日期"), "结束": r.get("结束日期"),
              "里程碑": r.get("里程碑节点"), "状态": r.get("status")}
             for r in all_rows
+        ]
+        # 排期处置台账：与环境报警清单按同一报警ID对齐，兼容没有台账的旧排期
+        base["处置台账"] = [
+            {
+                "排期ID": r.get("id"),
+                "计划工序": r.get("计划工序"),
+                "报警ID": record.get("报警ID"),
+                "监测位置": record.get("监测位置"),
+                "窗口": record.get("窗口"),
+                "处置": record.get("处置"),
+            }
+            for r in all_rows
+            for record in r.get("暂停台账", [])
         ]
         return base
